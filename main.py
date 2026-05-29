@@ -3,7 +3,6 @@ import os
 import sqlite3
 import logging
 import aiohttp
-from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice, PreCheckoutQuery
 from aiogram.filters import Command
@@ -13,13 +12,12 @@ from aiogram.utils.chat_action import ChatActionSender
 # Настройка логирования
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-# Загрузка переменных окружения (токены из .env или системных переменных хостинга)
-load_dotenv()
+# Получаем ключи напрямую из переменных окружения сервера
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 
 if not BOT_TOKEN or not DEEPSEEK_API_KEY:
-    logging.warning("BOT_TOKEN или DEEPSEEK_API_KEY не найдены! Проверь настройки переменных окружения.")
+    logging.warning("BOT_TOKEN или DEEPSEEK_API_KEY не найдены! Проверь переменные окружения на хостинге.")
 
 # Инициализация бота и диспетчера
 bot = Bot(token=BOT_TOKEN, default=types.DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -28,7 +26,7 @@ dp = Dispatcher()
 # Словарь для хранения активных тасков генерации (для отмены)
 active_generations = {}
 
-# --- БАЗА ДАННЫХ (Адаптировано под требования твоего хостинга) ---
+# --- БАЗА ДАННЫХ (Адаптировано под хостинг) ---
 DATA_DIR = os.getenv('DATA_DIR', '/app/data')
 # Если папки нет, пытаемся создать
 if not os.path.exists(DATA_DIR):
@@ -103,7 +101,6 @@ def clear_history(user_id: int):
         cursor = conn.cursor()
         cursor.execute("DELETE FROM history WHERE user_id = ?", (user_id,))
         conn.commit()
-
 
 # --- КЛАВИАТУРЫ (UI) ---
 def get_main_kb():
@@ -322,7 +319,7 @@ async def process_successful_payment(message: types.Message):
     text = "❤️ Огромное спасибо за поддержку! Это очень мотивирует." if settings['lang'] == 'ru' else "❤️ Thank you!"
     await message.answer(text)
 
-# --- ГЛАВНАЯ ЛОГИКА ОБЩЕНИЯ С ИИ (Через прямые HTTP запросы) ---
+# --- ГЛАВНАЯ ЛОГИКА ОБЩЕНИЯ С ИИ ---
 @dp.callback_query(F.data == "cancel_gen")
 async def process_cancel(callback: types.CallbackQuery):
     user_id = callback.from_user.id
@@ -356,7 +353,6 @@ async def fetch_llm_response(user_id: int, chat_id: int, user_text: str):
                 "max_tokens": 2000
             }
             
-            # Делаем прямой запрос без библиотеки openai
             async with aiohttp.ClientSession() as session:
                 async with session.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload) as response:
                     if response.status == 200:
