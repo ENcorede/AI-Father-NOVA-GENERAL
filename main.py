@@ -1,49 +1,48 @@
 import asyncio
 import os
 import sqlite3
-import re
+import logging
+import aiohttp
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice, PreCheckoutQuery
 from aiogram.filters import Command
-from aiogram.enums import ParseMode, ChatAction
+from aiogram.enums import ParseMode
 from aiogram.utils.chat_action import ChatActionSender
-from openai import AsyncOpenAI
-import logging
 
-# Настройка логирования (для себя, чтобы видеть ошибки)
+# Настройка логирования
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-# Загрузка переменных окружения (токены берем из .env)
+# Загрузка переменных окружения (токены из .env или системных переменных хостинга)
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 
 if not BOT_TOKEN or not DEEPSEEK_API_KEY:
-    raise ValueError("Убедитесь, что BOT_TOKEN и DEEPSEEK_API_KEY указаны в .env файле.")
+    logging.warning("BOT_TOKEN или DEEPSEEK_API_KEY не найдены! Проверь настройки переменных окружения.")
 
-# Инициализация бота, диспетчера и клиента OpenRouter
+# Инициализация бота и диспетчера
 bot = Bot(token=BOT_TOKEN, default=types.DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
-client = AsyncOpenAI(
-    base_url="https://openrouter.ai/api/v1",
-    api_key=DEEPSEEK_API_KEY,
-)
 
-# Словарь для хранения активных тасков генерации (чтобы можно было отменить)
+# Словарь для хранения активных тасков генерации (для отмены)
 active_generations = {}
 
-# --- БАЗА ДАННЫХ ---
-DB_DIR = "data"
-DB_PATH = f"{DB_DIR}/bot_database.sqlite"
+# --- БАЗА ДАННЫХ (Адаптировано под требования твоего хостинга) ---
+DATA_DIR = os.getenv('DATA_DIR', '/app/data')
+# Если папки нет, пытаемся создать
+if not os.path.exists(DATA_DIR):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except Exception as e:
+        logging.error(f"Не удалось создать директорию {DATA_DIR}, используем текущую папку. Ошибка: {e}")
+        DATA_DIR = "."
+
+DB_PATH = os.path.join(DATA_DIR, "bot_database.sqlite")
 
 def init_db():
-    if not os.path.exists(DB_DIR):
-        os.makedirs(DB_DIR)
-    
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        # Таблица настроек пользователей
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -54,7 +53,6 @@ def init_db():
                 preset TEXT DEFAULT 'standard'
             )
         ''')
-        # Таблица истории сообщений
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,7 +64,6 @@ def init_db():
         ''')
         conn.commit()
 
-# Вспомогательные функции для работы с БД
 def get_user_settings(user_id: int) -> dict:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -75,7 +72,6 @@ def get_user_settings(user_id: int) -> dict:
         if row:
             return {"lang": row[0], "emoji": row[1], "swear": row[2], "length": row[3], "preset": row[4]}
         
-        # Если юзера нет, создаем с дефолтными настройками
         cursor.execute("INSERT INTO users (user_id) VALUES (?)", (user_id,))
         conn.commit()
         return {"lang": "ru", "emoji": "off", "swear": "off", "length": "med", "preset": "standard"}
@@ -95,7 +91,6 @@ def save_message(user_id: int, role: str, content: str):
 def get_history(user_id: int, limit: int = 10) -> list:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        # Берем последние limit сообщений и сортируем в правильном порядке
         cursor.execute("""
             SELECT role, content FROM (
                 SELECT role, content FROM history WHERE user_id = ? ORDER BY id DESC LIMIT ?
@@ -111,33 +106,28 @@ def clear_history(user_id: int):
 
 
 # --- КЛАВИАТУРЫ (UI) ---
-
 def get_main_kb():
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⭐ Поддержка", callback_data="menu_support")],
         [InlineKeyboardButton(text="🔍 О боте", callback_data="menu_about")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu_settings")],
         [InlineKeyboardButton(text="🗑 Очистить историю диалога", callback_data="clear_history")]
     ])
-    return kb
 
 def get_support_kb():
-    # Кнопки для оплаты в Telegram Stars (XTR)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⭐️ 1 Звезда", callback_data="donate_1"),
          InlineKeyboardButton(text="⭐️ 10 Звёзд", callback_data="donate_10")],
         [InlineKeyboardButton(text="⭐️ 100 Звёзд", callback_data="donate_100"),
          InlineKeyboardButton(text="⭐️ 1000 Звёзд", callback_data="donate_1000")],
         [InlineKeyboardButton(text="🔙 Назад", callback_data="menu_main")]
     ])
-    return kb
 
 def get_settings_kb(settings: dict):
-    # Добавляем галочки/крестики для наглядности
     emoji_icon = "✅" if settings['emoji'] != 'off' else "❌"
     swear_icon = "✅" if settings['swear'] != 'off' else "❌"
     
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🫠 Эмодзи {emoji_icon}", callback_data="set_menu_emoji")],
         [InlineKeyboardButton(text=f"🤬 Маты {swear_icon}", callback_data="set_menu_swear")],
         [InlineKeyboardButton(text="📝 Длинна сообщения", callback_data="set_menu_length")],
@@ -145,12 +135,10 @@ def get_settings_kb(settings: dict):
         [InlineKeyboardButton(text="👾 Язык интерфейса", callback_data="set_menu_lang")],
         [InlineKeyboardButton(text="🔙 Назад", callback_data="menu_main")]
     ])
-    return kb
 
 def get_options_kb(setting_type: str, current_val: str):
-    # Универсальная функция для генерации подменю настроек
     buttons = []
-    if setting_type == "emoji" or setting_type == "swear":
+    if setting_type in ("emoji", "swear"):
         options = {"off": "Выключить", "min": "Минимально", "med": "Средне", "max": "Максимально"}
     elif setting_type == "length":
         options = {"min": "Короткий", "med": "Средний", "max": "Длинный"}
@@ -179,8 +167,7 @@ def get_cancel_kb():
         [InlineKeyboardButton(text="🚫 Отменить генерацию", callback_data="cancel_gen")]
     ])
 
-
-# --- ТЕКСТЫ ИНТЕРФЕЙСА (Словари для мультиязычности UI) ---
+# --- ТЕКСТЫ ИНТЕРФЕЙСА ---
 UI = {
     "ru": {
         "welcome": "🤖 Приветствую вас в боте AI Father!\n\n🗯️ Здесь вы можете абсолютно бесплатно общаться с исскуственным интеллектом а также настраивать его под себя.",
@@ -191,7 +178,7 @@ UI = {
         "set_swear": "Выберите уровень мата (осторожно, 18+):",
         "set_length": "Выберите предпочтительную длинну ответов:",
         "set_preset": "Выберите режим поведения бота:",
-        "set_lang": "Выберите язык интерфейса бота (сам ИИ может общаться на любом):"
+        "set_lang": "Выберите язык интерфейса бота:"
     },
     "en": {
         "welcome": "🤖 Welcome to AI Father bot!\n\n🗯️ Here you can chat with AI absolutely for free and customize it to your liking.",
@@ -202,17 +189,14 @@ UI = {
         "set_swear": "Select profanity level (18+):",
         "set_length": "Select preferred message length:",
         "set_preset": "Select bot persona preset:",
-        "set_lang": "Select interface language (AI can still speak any language):"
+        "set_lang": "Select interface language:"
     }
 }
 
-
 # --- ГЕНЕРАЦИЯ ПРОМПТОВ ДЛЯ ИИ ---
 def build_system_prompt(settings: dict) -> str:
-    # Базовое правило для красивого отображения в TG
-    base = "Ты телеграм бот. Отвечай всегда на языке пользователя (если не просят иного). Используй ТОЛЬКО HTML теги для форматирования текста: <b>жирный</b>, <i>курсив</i>, <code>код(моноширинный)</code>, <pre>блок кода</pre>, <u>подчеркнутый</u>, <s>зачеркнутый</s>. НИКОГДА не используй Markdown (звездочки ** и т.д.). "
+    base = "Ты телеграм бот. Отвечай всегда на языке пользователя (если не просят иного). Используй ТОЛЬКО HTML теги для форматирования текста: <b>жирный</b>, <i>курсив</i>, <code>код(моноширинный)</code>, <pre>блок кода</pre>, <u>подчеркнутый</u>, <s>зачеркнутый</s>. НИКОГДА не используй Markdown (** или *). "
     
-    # 1. Режим (Preset)
     presets = {
         "standard": "Ты умный и полезный ИИ-ассистент.",
         "expert": "Ты Эксперт-помощник. Раскладываешь всю информацию по полочкам, структурировано, профессионально и максимально понятно.",
@@ -224,28 +208,25 @@ def build_system_prompt(settings: dict) -> str:
     }
     prompt = base + presets.get(settings['preset'], presets['standard']) + " "
 
-    # 2. Маты (Swear)
     if settings['swear'] == 'off':
         if settings['preset'] == 'swearer':
-            prompt += "Ты токсичен, но используешь завуалированные ругательства, эвфемизмы и литературные оскорбления БЕЗ мата. "
+            prompt += "Ты токсичен, но используешь завуалированные ругательства БЕЗ мата. "
         else:
             prompt += "Категорически запрещено использовать мат и нецензурную лексику. "
     else:
         levels = {"min": "Иногда используй легкие ругательства. ", 
                   "med": "Используй мат органично, как обычный человек в разговоре. ", 
-                  "max": "Матерись очень много и грязно почти в каждом предложении (если это уместно контексту). "}
+                  "max": "Матерись очень много и грязно почти в каждом предложении (если уместно). "}
         prompt += levels.get(settings['swear'], "")
 
-    # 3. Эмодзи (Emoji)
     if settings['emoji'] == 'off':
         prompt += "Строго запрещено использовать любые эмодзи. "
     else:
-        levels = {"min": "Используй эмодзи очень редко (1-2 на большое сообщение). ", 
+        levels = {"min": "Используй эмодзи очень редко (1-2 на сообщение). ", 
                   "med": "Используй эмодзи умеренно для украшения текста. ", 
                   "max": "Используй ОЧЕНЬ много эмодзи 🚀🔥 в каждом предложении 💯! "}
         prompt += levels.get(settings['emoji'], "")
 
-    # 4. Длинна (Length)
     lengths = {
         "min": "Отвечай максимально кратко, по делу, 1-2 предложения, без воды.",
         "med": "Отвечай развернуто, но не затягивай (средний размер).",
@@ -255,12 +236,9 @@ def build_system_prompt(settings: dict) -> str:
 
     return prompt
 
-
 # --- ХЭНДЛЕРЫ МЕНЮ И НАВЫКОВ ---
-
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
-    # Получаем (или создаем) настройки, чтобы узнать язык
     settings = get_user_settings(message.from_user.id)
     lang = settings['lang']
     await message.answer(UI[lang]['welcome'], reply_markup=get_main_kb())
@@ -291,44 +269,33 @@ async def process_clear_history(callback: types.CallbackQuery):
     text = "✅ История диалога очищена!" if settings['lang'] == 'ru' else "✅ Chat history cleared!"
     await callback.answer(text, show_alert=True)
 
-# Подменю настроек (переход)
 @dp.callback_query(F.data.startswith("set_menu_"))
 async def process_settings_submenu(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     settings = get_user_settings(user_id)
     lang = settings['lang']
-    setting_type = callback.data.split("_")[2] # emoji, swear, length, preset, lang
+    setting_type = callback.data.split("_")[2]
     
-    text_keys = {
-        "emoji": "set_emoji", "swear": "set_swear", 
-        "length": "set_length", "preset": "set_preset", "lang": "set_lang"
-    }
-    
+    text_keys = {"emoji": "set_emoji", "swear": "set_swear", "length": "set_length", "preset": "set_preset", "lang": "set_lang"}
     msg_text = UI[lang][text_keys[setting_type]]
-    current_val = settings[setting_type]
     
-    await callback.message.edit_text(msg_text, reply_markup=get_options_kb(setting_type, current_val))
+    await callback.message.edit_text(msg_text, reply_markup=get_options_kb(setting_type, settings[setting_type]))
     await callback.answer()
 
-# Сохранение настройки
 @dp.callback_query(F.data.startswith("save_"))
 async def process_save_setting(callback: types.CallbackQuery):
     user_id = callback.from_user.id
     parts = callback.data.split("_")
-    setting_type = parts[1]
-    value = parts[2]
+    setting_type, value = parts[1], parts[2]
     
     update_user_setting(user_id, setting_type, value)
-    
-    # Возвращаемся в главное меню настроек после изменения
     new_settings = get_user_settings(user_id)
     lang = new_settings['lang']
     
     await callback.message.edit_text(UI[lang]['settings'], reply_markup=get_settings_kb(new_settings))
     await callback.answer("Сохранено!" if lang == 'ru' else "Saved!")
 
-
-# --- ДОНАТЫ (Telegram Stars) ---
+# --- ДОНАТЫ ---
 @dp.callback_query(F.data.startswith("donate_"))
 async def process_donate(callback: types.CallbackQuery):
     amount = int(callback.data.split("_")[1])
@@ -336,18 +303,12 @@ async def process_donate(callback: types.CallbackQuery):
     lang = settings['lang']
     
     title = "Поддержка проекта" if lang == 'ru' else "Project Support"
-    desc = f"Донат создателю бота ({amount} звезд)" if lang == 'ru' else f"Donation to creator ({amount} stars)"
+    desc = f"Донат создателю бота ({amount} звезд)" if lang == 'ru' else f"Donation ({amount} stars)"
     
     prices = [LabeledPrice(label="XTR", amount=amount)]
-    
     await bot.send_invoice(
-        chat_id=callback.message.chat.id,
-        title=title,
-        description=desc,
-        payload=f"donate_{amount}",
-        provider_token="", # Для XTR (Telegram Stars) токен провайдера должен быть пустым
-        currency="XTR",
-        prices=prices
+        chat_id=callback.message.chat.id, title=title, description=desc,
+        payload=f"donate_{amount}", provider_token="", currency="XTR", prices=prices
     )
     await callback.answer()
 
@@ -358,12 +319,10 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: types.Message):
     settings = get_user_settings(message.from_user.id)
-    text = "❤️ Огромное спасибо за поддержку! Это очень мотивирует." if settings['lang'] == 'ru' else "❤️ Thank you so much for your support!"
+    text = "❤️ Огромное спасибо за поддержку! Это очень мотивирует." if settings['lang'] == 'ru' else "❤️ Thank you!"
     await message.answer(text)
 
-
-# --- ГЛАВНАЯ ЛОГИКА ОБЩЕНИЯ С ИИ ---
-
+# --- ГЛАВНАЯ ЛОГИКА ОБЩЕНИЯ С ИИ (Через прямые HTTP запросы) ---
 @dp.callback_query(F.data == "cancel_gen")
 async def process_cancel(callback: types.CallbackQuery):
     user_id = callback.from_user.id
@@ -373,8 +332,6 @@ async def process_cancel(callback: types.CallbackQuery):
         
         settings = get_user_settings(user_id)
         text = "🛑 Генерация отменена." if settings['lang'] == 'ru' else "🛑 Generation cancelled."
-        
-        # Редактируем сообщение с предупреждением (убираем кнопку)
         await callback.message.edit_text(text)
     await callback.answer()
 
@@ -382,38 +339,47 @@ async def fetch_llm_response(user_id: int, chat_id: int, user_text: str):
     settings = get_user_settings(user_id)
     sys_prompt = build_system_prompt(settings)
     
-    # Собираем историю
     messages = [{"role": "system", "content": sys_prompt}]
-    history = get_history(user_id, limit=8) # Берем последние 8 сообщений для контекста
+    history = get_history(user_id, limit=8)
     messages.extend(history)
     messages.append({"role": "user", "content": user_text})
 
     try:
-        # Используем ChatActionSender, чтобы бот "печатал" на протяжении всего запроса
         async with ChatActionSender.typing(bot=bot, chat_id=chat_id):
-            response = await client.chat.completions.create(
-                model="deepseek/deepseek-chat", # Стандартная модель OpenRouter для DeepSeek
-                messages=messages,
-                max_tokens=2000
-            )
+            headers = {
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "model": "deepseek/deepseek-chat",
+                "messages": messages,
+                "max_tokens": 2000
+            }
             
-        ai_text = response.choices[0].message.content
-        
-        # Сохраняем в БД диалог
-        save_message(user_id, "user", user_text)
-        save_message(user_id, "assistant", ai_text)
-        
-        await bot.send_message(chat_id, ai_text)
-        
+            # Делаем прямой запрос без библиотеки openai
+            async with aiohttp.ClientSession() as session:
+                async with session.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        ai_text = data['choices'][0]['message']['content']
+                        
+                        save_message(user_id, "user", user_text)
+                        save_message(user_id, "assistant", ai_text)
+                        
+                        await bot.send_message(chat_id, ai_text)
+                    else:
+                        error_text = await response.text()
+                        logging.error(f"OpenRouter API Error: {response.status} - {error_text}")
+                        err_msg = "❌ Ошибка сервера ИИ. Попробуйте позже." if settings['lang'] == 'ru' else "❌ AI Server Error."
+                        await bot.send_message(chat_id, err_msg)
+                        
     except asyncio.CancelledError:
-        # Если таск отменили, просто выходим
-        pass
+        pass # Таск отменен
     except Exception as e:
         logging.error(f"LLM Error: {e}")
-        err_msg = "❌ Произошла ошибка при обращении к серверу." if settings['lang'] == 'ru' else "❌ API Error occurred."
+        err_msg = "❌ Произошла ошибка связи." if settings['lang'] == 'ru' else "❌ Connection Error."
         await bot.send_message(chat_id, err_msg)
     finally:
-        # Убираем таск из активных
         if user_id in active_generations:
             active_generations.pop(user_id, None)
 
@@ -421,17 +387,14 @@ async def fetch_llm_response(user_id: int, chat_id: int, user_text: str):
 async def handle_user_message(message: types.Message):
     user_id = message.from_user.id
     
-    # Если юзер уже ждет ответ
     if user_id in active_generations:
         settings = get_user_settings(user_id)
         text = "🚫 Сообщение генерируется. Отменить вы можете ниже." if settings['lang'] == 'ru' else "🚫 Message is generating. You can cancel below."
         await message.reply(text, reply_markup=get_cancel_kb())
         return
 
-    # Запускаем генерацию как фоновую задачу
     task = asyncio.create_task(fetch_llm_response(user_id, message.chat.id, message.text))
     active_generations[user_id] = task
-
 
 async def main():
     init_db()
